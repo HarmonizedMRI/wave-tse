@@ -100,6 +100,28 @@ every solver file above carries the suffix `_crop<C>` instead: for C = 0.8
 folder with the crop-0 results, the audit, the MB1 mapping check and the
 calibration; the input manifest does not record the crop.
 
+With `--fat-psf-region` (see
+[Water/fat two-PSF mode](#waterfat-two-psf-mode-optional-z-wave)), the
+folder also receives the water/fat products. Their tag is the lambda-0 tag
+followed by `_waterfat` for the automatic offset or by `_waterfat<offset>mm`
+for a fixed one (`lambda0_crop0p8_waterfat`, `lambda0_waterfat1p5mm`):
+
+| File | Content |
+|---|---|
+| `reports/<tag>_settings.json` | model, fat-region source and offset rule |
+| `nifti/<tag>_fat_region.nii.gz`, `reports/<tag>_fat_region.json` | fat region on the export grid (uint8), its sources and voxel counts per physical slice |
+| `nifti/<tag>_head_mask.nii.gz`, `nifti/<tag>_brain_mask.nii.gz` | the derived head mask and the SynthStrip brain mask, when `--fat-psf-region head` derives them |
+| `reports/<tag>_offset_sweep_group_XX.json`, `reports/<tag>_offset_selection.json` | automatic offset: the data residual of every group at every grid offset; the slice gradients, predicted displacements, grid, total residual per offset and the chosen offset |
+| `arrays/<tag>_group_XX.npy`, `reports/<tag>_group_XX.json`, `arrays/<tag>_complex_physical_slices.npy`, `nifti/<tag>_magnitude.nii.gz`, `nifti/<tag>_phase.nii.gz`, `figures/<tag>_all_slices.png`, `reports/<tag>_nifti_geometry.json`, `reports/<tag>_completed.json`, `reports/operator_tests<crop suffix>_waterfat.json` | as for lambda 0; the group reports record the fat offset and region size |
+
+The calibrated lambda-0 products are written as without the option and are
+unchanged. With `--l1-threshold-multiple` as well, the L1 run uses the
+two-PSF operator and its files carry the same suffix
+(`l1c0p5_crop0p8_waterfat_*`, `l1_noise_profile_crop0p8_waterfat.*`,
+`l1_noise_null_crop0p8_waterfat_group_XX.json`); a calibrated L1 run is a
+second run without `--fat-psf-region` into the same folder. The input
+manifest does not record the water/fat options.
+
 Nothing is overwritten. A rerun with the same inputs and settings resumes from
 the saved caches and checkpoints. A folder whose input manifest records other
 inputs or settings is rejected; use a new folder instead.
@@ -327,6 +349,90 @@ absorbed by its fit; on group 12 of the R2x4 scan the per-scan profile gives
 440 x 440 matrix allows the default 3 wavelet levels; a 440 x 220 export
 allows at most 2 (`--l1-wavelet-levels 2`).
 
+### Water/fat two-PSF mode (optional, z-Wave)
+
+Without fat suppression, MB2 scans with the z-cosine Wave show replicas of
+subcutaneous fat one Wave period along the readout (Ncycles pixels: 10 mm
+at 20 cycles and 0.5 mm pixels), a faint halo just outside the scalp and,
+inward, over the cortex next to the skull. The cause is the chemical shift
+of fat (-3.5 ppm, -431 Hz at 2.89 T) against the slice-select gradients: each
+pulse acts on fat displaced by `f_fat / G` along the slice, and the z-Wave
+PSF changes with the slice coordinate, so a PSF evaluated at the nominal
+slice leaves first-order (Bessel J1) replicas of the fat signal. The
+calibration is not at fault, and shifting the whole PSF also moves water.
+The y-sine Wave PSF and Cartesian data do not depend on the slice position;
+the mode stops for them.
+
+`--fat-psf-region` adds a second lambda-0 solution with the model
+
+```text
+E x = E(P) x + E(P_fat - P)(M_fat x) = E(P)((1 - M_fat) x) + E(P_fat)(M_fat x)
+```
+
+where `P` is the calibrated PSF, `P_fat` the same PSF with the fat offset
+added to the slice coordinate in both z terms (`-2 pi delta_kz z` and
+`b z / psfFovZ`), and `M_fat` the binary fat region. The difference form
+makes an empty region or a zero offset reproduce the single-PSF operator and
+solution exactly. The solver, preconditioner, tolerance and budget are those
+of the single-PSF lambda-0 solution, after the operator tests on the first
+group; the iteration count barely changes, and each iteration costs two
+operator applications.
+
+Fat region:
+
+- `--fat-psf-region MASK`: a NIfTI mask on the grid of this
+  reconstruction's export (the shape and affine of
+  `nifti/lambda0_magnitude.nii.gz`; voxels above 0.5 are fat region). Any
+  anatomy works, for example a fat map from a Dixon scan.
+- `--fat-psf-region head`: the head minus the brain dilated by 1 mm in
+  plane, i.e. scalp, subcutaneous fat, skull with its marrow, muscles and
+  the orbits. Slices without brain voxels (the most caudal ones) are
+  entirely fat region. The head mask comes from the calibrated lambda-0
+  image of the scan (in-plane Gaussian of 1 mm; threshold the larger of 5%
+  of the 99th percentile and the median plus 6 robust standard deviations of
+  the 5 mm in-plane border; per-slice opening of 3 mm, which removes thin
+  replicas, and closing of 1.5 mm; largest 26-connected component; per-slice
+  hole filling) unless `--fat-psf-head-mask` gives one. The brain mask comes
+  from SynthStrip on the lambda-0 magnitude NIfTI (`--synthstrip`, default
+  `mri_synthstrip` on the PATH with the FreeSurfer environment set up;
+  FreeSurfer 7.5.0 was tested, 8.1.0 fails on large volumes) unless
+  `--fat-psf-brain-mask` gives one.
+
+The region is anatomical, not a fat map: non-fat tissue in it (muscle,
+vitreous) is also reconstructed with the fat PSF.
+
+Fat offset:
+
+- `--fat-psf-offset-mm auto` (default): the fat frequency is -3.5 ppm times
+  the Larmor frequency of the TWIX header, and the slice gradient is read
+  from the `.seq` at the center of every excitation and refocusing pulse of
+  the first two echo trains. The displacement of each pulse in the PSF slice
+  coordinate is `f_fat / G` (the PSF uses minus the sidecar slice position,
+  which is the RF carrier divided by the gradient, and a frequency offset
+  moves that position by `-f / G`). A 0.25 mm grid covers the predicted
+  displacements with one extra step on each side; every group is solved at
+  every grid offset, and the offset with the lowest total relative data
+  residual `sqrt(sum_g ||E x_g - y_g||^2 / sum_g ||y_g||^2)` is used. A
+  minimum at a grid edge is logged as a warning.
+- `--fat-psf-offset-mm D`: use D mm; the tag becomes `_waterfat<D>mm`.
+
+On the 2026-12-03 scan (Prisma Fit, MB2 x Ry 4, 20 Wave cycles, 0.5 mm
+pixels, no fat suppression, `--espirit-crop 0.8`), the exported slice
+gradients (-6.92 mT/m at the excitation, -3.95 mT/m at the refocusing
+pulses) predict 1.47 and 2.56 mm. The selection on the 1.0 to 3.0 mm grid
+chose 1.5 mm (local vertex 1.48 mm, per-group optima 1.30 to 1.77 mm); 0.25
+mm either side raises the total residual by 0.03 to 0.04%, 0.5 mm by 0.12 to
+0.14%. The data residual fell in all 25 groups (total 0.2014 to 0.1991), CG
+needed the same 21 to 36 iterations, and the grid and the final solves took
+2.5 min on one GPU. The signal 1 to 8 mm outside the head, posterior along
+the readout, fell from 3.3% to 1.8% of the 99.5th head percentile (median of
+48 slices; 2.0% in the Cartesian MB2 scan of the session), and with L1 at
+C = 0.5 from 4.0% to 1.9%. The brain changed by 3.5 to 3.7% (relative L2),
+about 90% of it in the outer 10 mm, where the inward replicas of the scalp
+are removed. The derived head and SynthStrip brain masks instead of masks
+from a single-band scan changed the image by 1.2% in the head and not the
+outside signal.
+
 ### NIfTI export
 
 The centered-IFFT PE axis runs opposite the header PE axis and the direct
@@ -468,8 +574,10 @@ residual of each solution.
   with the RF sign convention measured on the Prisma 2026-10-15
   product-control MB1 data. Against the mixed calibration, the data residual
   matched within 1%, and at R > 1 CG needed fewer iterations and the
-  background noise was lower (1.57 times at MB2 R4). No in vivo scan has been
-  reconstructed with the appended calibration. The ACS z convention is the
+  background noise was lower (1.57 times at MB2 R4). In vivo sessions have
+  since been reconstructed with the appended calibration (2026-11-17 and
+  2026-12-03, sequences with the same calibration and sidecar format). The
+  ACS z convention is the
   negative Fourier-z convention that the mixed calibrations established; the
   ACS-versus-z-projection test re-checks it on every MB2 scan and the
   slice-reversal test on every MB1 scan.
@@ -488,3 +596,11 @@ residual of each solution.
   synthetic data and on group 12 of the TerraX 2026-10-25 R2x4 scan; the
   full-volume comparison above is pending. C = 0.5 has been reviewed on that
   scan only.
+- Water/fat two-PSF mode: synthetic tests of the operator (adjoint, exact
+  single-PSF limits, a two-species phantom) and one in vivo scan
+  (2026-12-03, MB2 x Ry 4 Wave, results above), where it reproduces an
+  independent implementation of the model to 4e-7 (relative L2 of the
+  complex group solutions) with the same masks. One offset stands for the
+  whole fat signal although excitation and refocusing displace fat
+  differently, and the anatomical region also gives the fat PSF to non-fat
+  tissue.

@@ -449,7 +449,7 @@ class L1Tests(unittest.TestCase):
             def run(threshold_multiple):
                 """Run the L1 stage with group data taken from ``groups``."""
                 args.l1_threshold_multiple = threshold_multiple
-                with mock.patch.object(cli, "group_terms", side_effect=lambda scan, group, *_: groups[group]) \
+                with mock.patch.object(cli, "group_terms", side_effect=lambda scan, group, *_, **__: groups[group]) \
                         as loader, mock.patch.object(cli, "l1_noise_null", wraps=cli.l1_noise_null) as null, \
                         mock.patch.object(cli.LOGGER, "disabled", True):
                     image, reports = cli.reconstruct_l1(scan, meta, None, calibration_folders, folders, encoding,

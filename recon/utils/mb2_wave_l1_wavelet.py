@@ -4,7 +4,8 @@ For one SMS group the solver minimizes
 
 ``0.5 * ||mb2_wave_forward(x) - y||^2 + sum_b lam[b] * ||W(x[b, rows])||_1``
 
-with the unchanged operator of :mod:`utils.mb2_cg_sense_wave`. ``W`` is an
+with the operator of :mod:`utils.mb2_cg_sense_wave`, optionally with its
+water/fat second PSF term (argument ``fat``). ``W`` is an
 orthonormal periodized 2D DWT applied to each band image separately on the
 non-oversampled readout rows; it never mixes the two physical slices, and the
 coarsest approximation band is not penalized. Readout rows outside ``rows``
@@ -140,7 +141,7 @@ def wavelet_l1(x, rows, wavelet="db4", levels=3):
     return norms
 
 
-def normal_operator_norm(sens, caipi_phase, wave_psf, mask, n_iter=30, seed=0):
+def normal_operator_norm(sens, caipi_phase, wave_psf, mask, n_iter=30, seed=0, fat=None):
     """Estimate the largest eigenvalue of the MB2 Wave normal operator by power iteration.
 
     Parameters
@@ -151,6 +152,8 @@ def normal_operator_norm(sens, caipi_phase, wave_psf, mask, n_iter=30, seed=0):
         Power iterations.
     seed : int
         CPU generator seed for the deterministic start vector.
+    fat : object, optional
+        Water/fat second PSF term of the operator; None for one PSF.
 
     Returns
     -------
@@ -163,14 +166,15 @@ def normal_operator_norm(sens, caipi_phase, wave_psf, mask, n_iter=30, seed=0):
     v = v / torch.linalg.vector_norm(v)
     value = 0.
     for _ in range(int(n_iter)):
-        w = mb2_wave_adjoint(mb2_wave_forward(v, sens, caipi_phase, wave_psf, mask), sens, caipi_phase, wave_psf, mask)
+        w = mb2_wave_adjoint(mb2_wave_forward(v, sens, caipi_phase, wave_psf, mask, fat=fat), sens, caipi_phase,
+                             wave_psf, mask, fat=fat)
         value = float(torch.vdot(v.reshape(-1), w.reshape(-1)).real)
         v = w / torch.linalg.vector_norm(w)
     return value
 
 
 def fista_l1_wavelet_mb2_wave(y, sens, caipi_phase, wave_psf, mask, lam, rows, x0=None,
-                              n_iter=300, tol=1e-4, lipschitz=None, wavelet="db4", levels=3):
+                              n_iter=300, tol=1e-4, lipschitz=None, wavelet="db4", levels=3, fat=None):
     """Solve the L1-wavelet regularized MB2 Wave problem with restarted FISTA.
 
     Parameters
@@ -192,6 +196,8 @@ def fista_l1_wavelet_mb2_wave(y, sens, caipi_phase, wave_psf, mask, lam, rows, x
         Stop when ``||x_k+1 - x_k|| / ||x_k+1||`` falls below this value.
     lipschitz : float, optional
         Gradient Lipschitz constant; 1.05 x power-iteration estimate when omitted.
+    fat : object, optional
+        Water/fat second PSF term of the operator; None for one PSF.
 
     Returns
     -------
@@ -209,15 +215,15 @@ def fista_l1_wavelet_mb2_wave(y, sens, caipi_phase, wave_psf, mask, lam, rows, x
     if len(lam) != 2 or not all(np.isfinite(v) and v >= 0 for v in lam):
         raise ValueError("lam must hold two finite nonnegative band weights")
     if lipschitz is None:
-        lipschitz = 1.05 * normal_operator_norm(sens, caipi_phase, wave_psf, mask)
+        lipschitz = 1.05 * normal_operator_norm(sens, caipi_phase, wave_psf, mask, fat=fat)
     step = 1 / lipschitz
     thresholds = [v * step for v in lam]
     x = torch.zeros((2, *sens.shape[2:]), dtype=torch.complex64, device=sens.device) if x0 is None else x0.clone()
     z, t = x.clone(), 1.
     history, restarts, converged = [], 0, False
     for iteration in range(int(n_iter)):
-        gradient = mb2_wave_adjoint(mb2_wave_forward(z, sens, caipi_phase, wave_psf, mask) - y,
-                                    sens, caipi_phase, wave_psf, mask)
+        gradient = mb2_wave_adjoint(mb2_wave_forward(z, sens, caipi_phase, wave_psf, mask, fat=fat) - y,
+                                    sens, caipi_phase, wave_psf, mask, fat=fat)
         x_new = wavelet_prox(z - step * gradient, thresholds, rows, wavelet, levels)
         # Gradient-based adaptive restart removes momentum oscillations.
         if float(torch.vdot((z - x_new).reshape(-1), (x_new - x).reshape(-1)).real) > 0:
@@ -230,7 +236,8 @@ def fista_l1_wavelet_mb2_wave(y, sens, caipi_phase, wave_psf, mask, lam, rows, x
         if change < tol:
             converged = True
             break
-    data_term = 0.5 * float(torch.sum(abs(mb2_wave_forward(x, sens, caipi_phase, wave_psf, mask) - y).double()**2))
+    data_term = 0.5 * float(torch.sum(abs(mb2_wave_forward(x, sens, caipi_phase, wave_psf, mask, fat=fat)
+                                          - y).double()**2))
     penalty = [v * n for v, n in zip(lam, wavelet_l1(x, rows, wavelet, levels))]
     info = {"iterations": iteration + 1, "converged": converged, "lipschitz": float(lipschitz),
             "restarts": restarts, "relative_change_history": history,

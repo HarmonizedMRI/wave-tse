@@ -166,6 +166,40 @@ calibration folder holds maps without their `arrays/csm_diagnostics_XX.npz`
 eigenvalue maps, which `--espirit-crop` needs. Reconstruct with a new
 `--calibration-dir`.
 
+### Water/fat two-PSF mode
+
+**A faint halo just outside the scalp, about one Wave period (Ncycles
+pixels) from it along the readout, in an MB2 Wave scan.** These are replicas
+of subcutaneous fat, displaced along the slice by its chemical shift; the
+z-Wave PSF of the nominal slice does not fit it. Reconstruct again into the
+same folder with `--fat-psf-region head`; see
+[Water/fat two-PSF mode](reconstruction.md#waterfat-two-psf-mode-optional-z-wave).
+
+**`--fat-psf-region needs a Wave scan with the z-cosine Wave`.** The y-sine
+MB1 Wave and Cartesian data do not depend on the slice position; omit the
+option.
+
+**`SynthStrip (...) was not found` or `SynthStrip failed`.** Set up the
+FreeSurfer environment (`FREESURFER_HOME` and its setup script) before the
+command, or pass `--synthstrip /path/to/mri_synthstrip`. FreeSurfer 8.1.0's
+SynthStrip fails on large volumes ("quantile() input tensor is too large");
+use 7.5.0, or give a brain mask with `--fat-psf-brain-mask`.
+
+**`Mask ... is not on the export grid`.** Region, head and brain masks must
+have the shape and affine of this reconstruction's
+`nifti/lambda0_magnitude.nii.gz`; resample them onto that grid first.
+
+**`The fat offset with the lowest residual ... lies at the edge of the
+predicted grid` (warning).** The data prefer an offset outside the
+displacements predicted from the slice-select gradients. Check
+`reports/<tag>_offset_selection.json`; a fixed `--fat-psf-offset-mm` writes
+its own tag.
+
+**`Existing provenance differs: .../<tag>_settings.json`.** The folder holds
+water/fat results of another fat region or offset rule under the same tag.
+A fixed offset writes its own tag; for another region, move the `<tag>_*`
+files aside or use a new output folder.
+
 ### L1-wavelet regularization
 
 **`L1-wavelet regularization is implemented for MB2 scans only`.** MB1 data

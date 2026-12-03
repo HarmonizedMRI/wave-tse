@@ -43,6 +43,13 @@ Description:
     above C (SigPy's crop rule) when they are used; results of C > 0 are
     tagged ``_crop<C>`` and can share the output folder with the crop-0 ones.
 
+    With ``--fat-psf-region``, MB2 scans with the z-cosine Wave are also
+    solved with a water/fat two-PSF model: voxels of a fat region get the
+    Wave PSF of the slice coordinate moved by the chemical-shift displacement
+    of fat (chosen by the data residual within the range predicted from the
+    slice-select gradients, or given). Its products are tagged ``_waterfat``;
+    the default products are unchanged.
+
 Notes:
     - Every output file is written exclusively; nothing is overwritten.
       Rerunning with the same inputs and settings resumes from the saved
@@ -67,6 +74,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 
@@ -103,6 +111,10 @@ from utils.oversampled_sensitivity import build_oversampled_sens
 from utils.psf_wrapped_phase_fit import fit_wrapped_phase_lines_2d
 from utils.wave_cg_sense_precondition import fftc_dim, ifftc_dim
 from utils.wave_psf_coefficient_processing import process_wave_yz_coefficients
+from utils.water_fat_psf import (
+    FAT_CHEMICAL_SHIFT_PPM, FatTerm, fat_frequency_hz, fat_region_from_masks, head_mask, offset_grid_m,
+    predicted_fat_offsets_m, select_offset, slice_select_gradients,
+)
 
 
 LOGGER = logging.getLogger("wave_tse_recon")
@@ -145,6 +157,13 @@ L1_NULL_SEED = 20261025           # the noise-only solve of group g uses L1_NULL
 L1_PROFILE_SEED = 20261026        # synthetic noise of the fit-leverage estimate
 L1_MAX_MARGIN_LEAKAGE = 1e-2      # predicted signal power / data power in the far margins
 L1_MIN_RESIDUAL_FRACTION = 0.2    # smallest noise fraction the lambda-0 fit may leave in the FOV
+
+# Water/fat two-PSF mode (--fat-psf-region).
+WATER_FAT_TAG = "waterfat"
+WATER_FAT_BRAIN_MARGIN_MM = 1.0       # in-plane distance from the brain mask that keeps the water PSF
+WATER_FAT_OFFSET_STEP_MM = 0.25       # grid step of the automatic offset selection
+WATER_FAT_MARGIN_STEPS = 1            # grid steps beyond the predicted displacement interval
+WATER_FAT_PREDICTION_EXCITATIONS = 2  # echo trains read for the slice-select gradients
 
 
 def main():
@@ -207,6 +226,8 @@ def main():
                 audit["MB"], audit["Ry"], audit["wave"], len(encoding["pairs"]), meta["kind"])
     if args.l1_threshold_multiple is not None:
         check_l1_support(audit, meta, args.l1_wavelet_levels)
+    if args.fat_psf_region is not None:
+        check_water_fat_support(audit)
     if args.stage == "audit":
         return
 
@@ -244,9 +265,13 @@ def main():
         completed["espirit_crop"] = args.espirit_crop
     ensure_json(folders["reports"] / f"{tag}_completed.json", completed)
     LOGGER.info("Reconstruction complete: %s", nifti["magnitude"])
+    water_fat = None
+    if args.fat_psf_region is not None:
+        water_fat, image = reconstruct_water_fat(inputs["tse"], tse_scan, meta, basis, calibration_folders,
+                                                 folders, encoding, cal_encoding, psf_fit, audit, args, image)
     if args.l1_threshold_multiple is not None:
         reconstruct_l1(tse_scan, meta, basis, calibration_folders, folders, encoding, cal_encoding,
-                       psf_fit, audit, args, image)
+                       psf_fit, audit, args, image, water_fat)
 
 
 def parse_arguments():
@@ -324,6 +349,27 @@ def parse_arguments():
     group.add_argument("--l1-tolerance", type=float, default=L1_DEFAULT_TOLERANCE,
                        help="FISTA stops when the relative image change falls below this value "
                             f"(default: {L1_DEFAULT_TOLERANCE:g}).")
+    group = parser.add_argument_group("water/fat two-PSF mode (MB2 scans with the z-cosine Wave only)")
+    group.add_argument("--fat-psf-region", metavar="{head,MASK}",
+                       help="Also reconstruct with the water/fat two-PSF model; the fat region gets the Wave "
+                            "PSF of the fat slice displacement. MASK: NIfTI mask on the grid of this "
+                            "reconstruction's NIfTI export (any anatomy, e.g. a fat map). head: the head mask "
+                            "minus the brain mask dilated by 1 mm (scalp, skull, muscles, orbits; slices "
+                            "without brain are entirely fat region). Default: off.")
+    group.add_argument("--fat-psf-offset-mm", metavar="{auto,MM}",
+                       help="Fat displacement in the PSF slice coordinate (minus the sidecar slice position) "
+                            "[mm]; auto (default) picks the lowest total lambda-0 data residual on a "
+                            f"{WATER_FAT_OFFSET_STEP_MM:g} mm grid around the displacements predicted from "
+                            "the slice-select gradients.")
+    group.add_argument("--fat-psf-head-mask", type=Path,
+                       help="Head mask for --fat-psf-region head (NIfTI on the export grid); default: derived "
+                            "from this scan's lambda-0 image.")
+    group.add_argument("--fat-psf-brain-mask", type=Path,
+                       help="Brain mask for --fat-psf-region head (NIfTI on the export grid); default: "
+                            "SynthStrip on this scan's lambda-0 image.")
+    group.add_argument("--synthstrip", default="mri_synthstrip",
+                       help="SynthStrip command for the default brain mask (default: mri_synthstrip on PATH; "
+                            "needs the FreeSurfer environment; tested with FreeSurfer 7.5.0).")
     args = parser.parse_args()
     if (args.calibration_twix is None) != (args.calibration_seq is None):
         parser.error("--calibration-twix and --calibration-seq go together")
@@ -345,6 +391,23 @@ def parse_arguments():
         parser.error("--l1-threshold-multiple must be positive and finite")
     if args.l1_wavelet_levels < 1 or args.l1_max_iterations < 1 or not 0 < args.l1_tolerance < 1:
         parser.error("L1 wavelet levels and iterations must be positive; --l1-tolerance in (0, 1)")
+    if args.fat_psf_region is None:
+        if args.fat_psf_offset_mm is not None or args.fat_psf_head_mask is not None or \
+                args.fat_psf_brain_mask is not None:
+            parser.error("--fat-psf-offset-mm, --fat-psf-head-mask and --fat-psf-brain-mask need --fat-psf-region")
+    elif args.fat_psf_region != "head" and (args.fat_psf_head_mask is not None or
+                                            args.fat_psf_brain_mask is not None):
+        parser.error("--fat-psf-head-mask and --fat-psf-brain-mask need --fat-psf-region head")
+    if args.fat_psf_offset_mm is not None:
+        if args.fat_psf_offset_mm == "auto":
+            args.fat_psf_offset_mm = None
+        else:
+            try:
+                args.fat_psf_offset_mm = float(args.fat_psf_offset_mm)
+            except ValueError:
+                parser.error("--fat-psf-offset-mm must be auto or a number of millimetres")
+            if not np.isfinite(args.fat_psf_offset_mm):
+                parser.error("--fat-psf-offset-mm must be finite")
     return args
 
 
@@ -1902,7 +1965,7 @@ def group_sensitivities(physical, calibration_folders, nx_os, crop=0.0):
     return torch.stack([build_oversampled_sens(m[..., None], nx_os)[..., 0] for m in maps])
 
 
-def wave_psf(physical, meta, cal_encoding, psf_fit, ny, use_z=True):
+def wave_psf(physical, meta, cal_encoding, psf_fit, ny, use_z=True, z_offset_m=0.0):
     """Return the hybrid-space Wave PSF of one SMS group or MB1 slice.
 
     Args:
@@ -1912,16 +1975,25 @@ def wave_psf(physical, meta, cal_encoding, psf_fit, ny, use_z=True):
         psf_fit: ``prepare_psf`` coefficients.
         ny: PE matrix size.
         use_z: Include the z-cosine terms (MB2); false for the y-sine MB1 Wave.
+        z_offset_m: Offset added to the PSF slice coordinate of every band [m]
+            (water/fat mode: the PSF of tissue displaced along the slice).
 
     Returns:
         numpy.ndarray: complex64 (band, Nx_os, Ny).
+
+    Raises:
+        ValueError: For a slice offset without the z-cosine terms.
     """
     fov_y = float(meta["fov"][1])
     y_m = phase_coordinates_m(ny, fov_y)
+    if z_offset_m and not use_z:
+        raise ValueError("A slice-coordinate offset needs the z-cosine Wave terms")
     if use_z:
         # Wave z is the negative sidecar slice position, as established by the
         # calibration's direct-slice versus Fourier-z test.
         z = -np.asarray(meta["slicePositions"], float)[physical, None, None]
+        if z_offset_m:
+            z = z + z_offset_m
         angle = -2 * np.pi * (cal_encoding["delta_y"][None, :, None] * y_m[None, None]
                               + cal_encoding["delta_z"][None, :, None] * z)
         angle += (psf_fit["a_processed"][None, :, None] * y_m[None, None] / fov_y
@@ -1936,7 +2008,7 @@ def wave_psf(physical, meta, cal_encoding, psf_fit, ny, use_z=True):
 
 
 def group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit, device,
-                crop=0.0):
+                crop=0.0, water_fat=None):
     """Return the measured data and the encoding terms of one slice group.
 
     Args:
@@ -1951,12 +2023,15 @@ def group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_enc
         audit: ``audit_tse`` report.
         device: Torch device of the tensors.
         crop: ESPIRiT crop of the sensitivities (:func:`slice_maps`).
+        water_fat: None, or the water/fat mode with ``offset_m`` and the
+            ``region`` (Nx, Ny, physical slice) of :func:`reconstruct_water_fat`.
 
     Returns:
         dict: Tensors ``data`` (virtual coil, Nx_os, Ny), ``sens`` (band,
         virtual coil, Nx_os, Ny), ``phase`` (band, Ny), ``psf`` (band, Nx_os,
         Ny; ones without Wave) and ``mask`` (1, 1, Ny), plus ``raw_sli``,
-        the ``physical`` slice indices and the sampled ``lines``.
+        the ``physical`` slice indices, the sampled ``lines`` and ``fat``
+        (the :class:`utils.water_fat_psf.FatTerm` of the water/fat mode, or None).
     """
     nx_os, ny = int(meta["Nx_os"]), int(meta["Ny"])
     physical = encoding["pairs"][group]
@@ -1964,12 +2039,40 @@ def group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_enc
     psf = np.ones((len(physical), nx_os, ny), np.complex64)
     if audit["wave"]:
         psf = wave_psf(physical, meta, cal_encoding, psf_fit, ny, use_z=wave_axes(audit)[1])
+    psf = torch.as_tensor(psf, device=device)
+    fat = None
+    if water_fat is not None:
+        fat = water_fat_term(physical, water_fat["offset_m"], water_fat["region"], psf, meta, cal_encoding, psf_fit)
     return {"data": torch.as_tensor(data, device=device),
             "sens": group_sensitivities(physical, calibration_folders, nx_os, crop).to(device),
             "phase": torch.as_tensor(encoding["phase"][group], device=device),
-            "psf": torch.as_tensor(psf, device=device),
+            "psf": psf,
             "mask": torch.as_tensor(encoding["mask"][group][None, None], device=device),
-            "raw_sli": sli, "physical": physical, "lines": np.flatnonzero(encoding["mask"][group] > 0)}
+            "raw_sli": sli, "physical": physical, "lines": np.flatnonzero(encoding["mask"][group] > 0),
+            "fat": fat}
+
+
+def water_fat_term(physical, offset_m, region, psf, meta, cal_encoding, psf_fit):
+    """Return the second PSF term of the water/fat operator of one group.
+
+    Args:
+        physical: Zero-based physical slice indices of the bands.
+        offset_m: Fat displacement in the PSF slice coordinate [m].
+        region: Boolean fat region (Nx, Ny, physical slice).
+        psf: Water (calibrated) PSF tensor (band, Nx_os, Ny) of the group.
+        meta, cal_encoding, psf_fit: As for :func:`wave_psf`.
+
+    Returns:
+        utils.water_fat_psf.FatTerm: fat PSF minus ``psf`` and the region on
+        the oversampled readout grid (zero outside the native rows), on the
+        device of ``psf``.
+    """
+    nx, ny, nx_os = int(meta["Nx"]), int(meta["Ny"]), int(meta["Nx_os"])
+    fat_psf = torch.as_tensor(wave_psf(physical, meta, cal_encoding, psf_fit, ny, use_z=True, z_offset_m=offset_m),
+                              device=psf.device)
+    full = np.zeros((len(physical), nx_os, ny), np.float32)
+    full[:, native_rows(nx, nx_os)] = np.asarray(region, bool)[:, :, physical].transpose(2, 0, 1)
+    return FatTerm(fat_psf - psf, torch.as_tensor(full, device=psf.device))
 
 
 def mb1_least_squares(data, sens, phase):
@@ -2245,14 +2348,16 @@ def mb1_cg_mapping_residual(data, candidate, encoding, group, psf, calibration_f
     return relative_norm(mb2_wave_forward(image, sens, phase, wave, mask) - data * mask, data * mask)
 
 
-def operator_tests(sens, phase, psf, mask, folders, max_iterations, tolerance, suffix=""):
+def operator_tests(sens, phase, psf, mask, folders, max_iterations, tolerance, suffix="", fat=None):
     """Require real-grid adjoint and synthetic-recovery checks of the Wave operator (MB1 or MB2).
 
     Args:
         sens, phase, psf, mask: Encoding of the first measured group.
         folders: TSE output folders; writes ``reports/operator_tests<suffix>.json``.
         max_iterations, tolerance: CG settings of the measured groups.
-        suffix: :func:`crop_suffix` of the maps in ``sens``.
+        suffix: :func:`crop_suffix` of the maps in ``sens``, followed by the
+            water/fat suffix when ``fat`` is given.
+        fat: Water/fat second PSF term of the operator, or None.
 
     Raises:
         ValueError: If the adjoint error exceeds 1e-5, the synthetic data
@@ -2265,15 +2370,15 @@ def operator_tests(sens, phase, psf, mask, folders, max_iterations, tolerance, s
     shape_x, shape_y = (sens.shape[0], *sens.shape[2:]), sens.shape[1:]
     x = torch.randn(shape_x, dtype=torch.complex64, generator=generator).to(sens.device)
     y = torch.randn(shape_y, dtype=torch.complex64, generator=generator).to(sens.device)
-    ax = mb2_wave_forward(x, sens, phase, psf, mask)
-    ahy = mb2_wave_adjoint(y, sens, phase, psf, mask)
+    ax = mb2_wave_forward(x, sens, phase, psf, mask, fat=fat)
+    ahy = mb2_wave_adjoint(y, sens, phase, psf, mask, fat=fat)
     lhs = (ax.conj().to(torch.complex128) * y).sum()
     rhs = (x.conj().to(torch.complex128) * ahy).sum()
     adjoint = float((abs(lhs - rhs) / torch.maximum(abs(lhs), abs(rhs))).cpu())
     del y, ahy
     recovered, info = cg_sense_mb2_wave_2d(ax, sens, phase, psf, mask, n_iter=max_iterations,
-                                           tol=tolerance, verbose=False, return_info=True)
-    residual = relative_norm(mb2_wave_forward(recovered, sens, phase, psf, mask) - ax, ax)
+                                           tol=tolerance, verbose=False, return_info=True, fat=fat)
+    residual = relative_norm(mb2_wave_forward(recovered, sens, phase, psf, mask, fat=fat) - ax, ax)
     report = {"adjoint_error": adjoint, "synthetic_data_residual": residual, "solver": info}
     if adjoint > 1e-5 or residual > 1e-3 or not info["converged"]:
         save_json(folders["reports"] / f"operator_tests{suffix}_failed_{time.strftime('%Y%m%d_%H%M%S')}.json",
@@ -2283,14 +2388,15 @@ def operator_tests(sens, phase, psf, mask, folders, max_iterations, tolerance, s
 
 
 def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding, cal_encoding,
-                       psf_fit, audit, args):
+                       psf_fit, audit, args, water_fat=None):
     """Reconstruct every slice group, saving checkpoints, and assemble the volume.
 
     Complete no-Wave MB1 groups use :func:`mb1_least_squares`; MB2 groups and
     MB1 groups with the y-sine Wave or an undersampled grid use lambda-0
     CG-SENSE with the Wave PSF (or a unit PSF without Wave). Existing group
     checkpoints are reused after their digest and physical indices match.
-    Files carry :func:`solver_tag` of ``args.espirit_crop``.
+    Files carry :func:`solver_tag` of ``args.espirit_crop``, followed by the
+    water/fat suffix with ``water_fat``.
 
     Args:
         scan: Header-only TSE measurement.
@@ -2304,6 +2410,9 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
         audit: ``audit_tse`` report.
         args: Parsed arguments (device, iterations, tolerance, free space,
             ESPIRiT crop).
+        water_fat: None, or the water/fat mode (``offset_m``, ``region``,
+            ``suffix``) of :func:`reconstruct_water_fat`; the groups are then
+            solved with the two-PSF operator.
 
     Returns:
         tuple: complex64 volume (Nx, Ny, physical slice) in physical slice
@@ -2320,7 +2429,8 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
     reports = []
     basis_digest = digest(calibration_folders["cache"] / "global_coil_basis.npy")
     crop = args.espirit_crop
-    tag = solver_tag(crop)
+    suffix = crop_suffix(crop) + (water_fat["suffix"] if water_fat is not None else "")
+    tag = SOLVER_TAG + suffix
     for group, physical in enumerate(encoding["pairs"]):
         path = folders["arrays"] / f"{tag}_group_{group:02d}.npy"
         report_path = folders["reports"] / f"{tag}_group_{group:02d}.json"
@@ -2335,8 +2445,9 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
         else:
             require_free_space(folders["arrays"], args.min_free_gib)
             terms = group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_encoding,
-                                psf_fit, audit, device, crop)
+                                psf_fit, audit, device, crop, water_fat=water_fat)
             data, sens, phase, psf, mask = (terms[key] for key in ("data", "sens", "phase", "psf", "mask"))
+            fat = terms.get("fat")
             if audit["MB"] == 1 and not audit["wave"] and np.all(encoding["mask"][group] == 1):
                 result, prediction = mb1_least_squares(data, sens, phase)
                 info = {"method": "exact least-squares coil combination of a complete grid",
@@ -2345,11 +2456,11 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
                 # MB2, and MB1 with the y-sine Wave or an undersampled grid as a
                 # one-band problem.
                 operator_tests(sens, phase, psf, mask, folders, args.max_iterations, args.tolerance,
-                               crop_suffix(crop))
+                               suffix, fat=fat)
                 result, info = cg_sense_mb2_wave_2d(data, sens, phase, psf, mask, n_iter=args.max_iterations,
                                                     tol=args.tolerance, lambda_l2=0, verbose=False,
-                                                    return_info=True)
-                prediction = mb2_wave_forward(result, sens, phase, psf, mask)
+                                                    return_info=True, fat=fat)
+                prediction = mb2_wave_forward(result, sens, phase, psf, mask, fat=fat)
             recovered = result[:, rows].cpu().numpy().astype(np.complex64)
             report = {"group_0based": group, "physical_indices_0based": physical.tolist(),
                       "raw_sli": terms["raw_sli"], "sampled_lines": int(encoding["mask"][group].sum()),
@@ -2358,6 +2469,10 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
                       "device": str(device), "shared_basis_sha256": basis_digest}
             if crop > 0:
                 report["espirit_crop"] = crop
+            if water_fat is not None:
+                report["water_fat"] = {"fat_offset_mm": water_fat["offset_m"] * 1e3,
+                                       "fat_region_voxels": [int(water_fat["region"][:, :, p].sum())
+                                                             for p in physical]}
             if not np.isfinite(recovered).all() or not info["converged"]:
                 save_json(folders["reports"] / f"{tag}_group_{group:02d}_failed_"
                           f"{time.strftime('%Y%m%d_%H%M%S')}.json", report)
@@ -2366,8 +2481,8 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
             report["checkpoint_sha256"] = digest(path)
             save_json(report_path, report)
             LOGGER.info("Group %d/%d physical %s residual %.6f%s", group + 1, len(encoding["pairs"]),
-                        physical.tolist(), report["relative_data_residual"], f" ({tag})" if crop > 0 else "")
-            del terms, data, sens, phase, psf, mask, result, prediction
+                        physical.tolist(), report["relative_data_residual"], f" ({tag})" if suffix else "")
+            del terms, data, sens, phase, psf, mask, fat, result, prediction
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -2379,6 +2494,418 @@ def reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding
     elif not np.array_equal(np.load(path), image):
         raise ValueError("Existing assembled volume differs from the group checkpoints")
     return image, reports
+
+
+def water_fat_suffix(offset_mm):
+    """Return the file-tag suffix of the water/fat mode.
+
+    Args:
+        offset_mm: Fixed fat offset [mm], or None for the automatic selection.
+
+    Returns:
+        str: ``_waterfat`` for the automatic selection, otherwise e.g.
+        ``_waterfat1p5mm`` (``m`` for a minus sign: ``_waterfatm0p5mm``).
+    """
+    if offset_mm is None:
+        return "_" + WATER_FAT_TAG
+    return "_" + WATER_FAT_TAG + f"{offset_mm:g}".replace("-", "m").replace(".", "p") + "mm"
+
+
+def check_water_fat_support(audit):
+    """Stop before any reconstruction when the water/fat mode does not apply.
+
+    Args:
+        audit: ``audit_tse`` report.
+
+    Raises:
+        ValueError: Without the z-cosine Wave (Cartesian scans and the y-sine
+            MB1 Wave), whose PSF does not depend on the slice position.
+    """
+    if not (audit["wave"] and wave_axes(audit)[1]):
+        raise ValueError("--fat-psf-region needs a Wave scan with the z-cosine Wave (MB2 Wave): without it the "
+                         "PSF does not depend on the slice position and fat needs no second PSF")
+
+
+def file_record(path):
+    """Return the path and SHA-256 of an input file (no timestamps, so that copies compare equal)."""
+    path = Path(path).resolve(strict=True)
+    return {"path": str(path), "sha256": digest(path)}
+
+
+def water_fat_settings(args):
+    """Return the settings record of the water/fat mode, stored as ``reports/<tag>_settings.json``.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        dict: Model, fat-region source, offset rule and solver settings; a
+        folder holding results of the same tag with other settings is
+        rejected.
+    """
+    settings = {"model": "E x = E(P_water) x + E(P_fat - P_water)(M_fat x); P_water is the calibrated PSF, P_fat the "
+                         "same PSF at the slice coordinate moved by the fat offset, M_fat the fat region",
+                "fat_chemical_shift_ppm": FAT_CHEMICAL_SHIFT_PPM,
+                "solver": "lambda-0 PCG of the single-PSF solver (diagonal coil-power preconditioner)",
+                "max_iterations": args.max_iterations, "tolerance": args.tolerance}
+    if args.fat_psf_offset_mm is None:
+        settings["offset"] = {"mode": "auto", "grid_step_mm": WATER_FAT_OFFSET_STEP_MM,
+                              "grid": "multiples of the step covering the displacements fat frequency / slice "
+                                      "gradient at the center of the excitation and refocusing pulses, "
+                                      f"extended by {WATER_FAT_MARGIN_STEPS} step on each side",
+                              "criterion": "lowest total relative data residual sqrt(sum_g ||E x_g - y_g||^2 / "
+                                           "sum_g ||y_g||^2) of the lambda-0 solutions of all groups"}
+    else:
+        settings["offset"] = {"mode": "fixed", "offset_mm": args.fat_psf_offset_mm}
+    if args.fat_psf_region == "head":
+        head = (file_record(args.fat_psf_head_mask) if args.fat_psf_head_mask is not None
+                else "whole-head mask of this scan's lambda-0 image")
+        brain = (file_record(args.fat_psf_brain_mask) if args.fat_psf_brain_mask is not None
+                 else {"synthstrip": args.synthstrip, "input": "this scan's lambda-0 magnitude NIfTI"})
+        settings["fat_region"] = {"source": "head", "head_mask": head, "brain_mask": brain,
+                                  "brain_margin_mm": WATER_FAT_BRAIN_MARGIN_MM,
+                                  "slices_without_brain": "entirely fat region"}
+    else:
+        settings["fat_region"] = {"source": "mask", **file_record(args.fat_psf_region)}
+    if args.espirit_crop > 0:
+        settings["espirit_crop"] = args.espirit_crop
+    return settings
+
+
+def load_mask_nifti(path, affine, shape):
+    """Load a mask on the NIfTI export grid and return it in the reconstruction orientation.
+
+    Args:
+        path: NIfTI file; voxels above 0.5 are inside.
+        affine: Affine of the reconstruction's NIfTI export.
+        shape: Volume shape (Nx, Ny, physical slice).
+
+    Returns:
+        numpy.ndarray: Boolean (Nx, Ny, physical slice), flipped back along PE
+        and slice like the export (:func:`export_volume`).
+
+    Raises:
+        ValueError: If the grid, the affine or the values do not fit.
+    """
+    image = nib.load(path)
+    if tuple(image.shape[:3]) != tuple(shape) or any(n != 1 for n in image.shape[3:]):
+        raise ValueError(f"Mask {path} has shape {image.shape}, not the export grid {tuple(shape)}")
+    if not np.allclose(image.affine, affine, atol=1e-3):
+        raise ValueError(f"Mask {path} is not on the export grid: affine {image.affine.tolist()} differs from "
+                         f"{np.asarray(affine).tolist()}")
+    data = np.asarray(image.dataobj, np.float32).reshape(shape)
+    if not np.isfinite(data).all():
+        raise ValueError(f"Mask {path} holds nonfinite values")
+    return np.ascontiguousarray(np.flip(data > .5, axis=(1, 2)))
+
+
+def save_mask_nifti(mask, affine, path):
+    """Write a boolean mask (Nx, Ny, physical slice) as a uint8 NIfTI on the export grid, exclusively."""
+    value = np.flip(np.asarray(mask, bool), axis=(1, 2)).astype(np.uint8)
+    nifti = nib.Nifti1Image(value, affine)
+    nifti.header.set_xyzt_units("mm", "sec")
+    nifti.set_qform(affine, 1)
+    nifti.set_sform(affine, 1)
+    if Path(path).exists():
+        raise FileExistsError(path)
+    nib.save(nifti, path)
+
+
+def run_synthstrip(command, image_path, mask_path, affine, shape):
+    """Return the SynthStrip brain mask of a magnitude NIfTI, running SynthStrip once.
+
+    Args:
+        command: SynthStrip executable (name on PATH or path).
+        image_path: Magnitude NIfTI on the export grid.
+        mask_path: Output mask NIfTI; reused when it exists.
+        affine, shape: Export grid, as for :func:`load_mask_nifti`.
+
+    Returns:
+        tuple: Boolean brain mask (Nx, Ny, physical slice) and a JSON record.
+
+    Raises:
+        ValueError: If SynthStrip is missing or fails, or its mask is not on
+            the export grid.
+    """
+    executable = shutil.which(str(command))
+    if executable is None:
+        raise ValueError(f"SynthStrip ({command}) was not found; set up the FreeSurfer environment (FreeSurfer "
+                         "7.5.0 was tested; 8.1.0 fails on large volumes), pass --synthstrip, or give "
+                         "--fat-psf-brain-mask")
+    call = [executable, "-i", str(image_path), "-m", str(mask_path)]
+    record = {"source": "SynthStrip", "command": call, "input": file_record(image_path)}
+    if not Path(mask_path).exists():
+        partial = Path(mask_path).with_name("partial_" + Path(mask_path).name)
+        partial.unlink(missing_ok=True)
+        LOGGER.info("SynthStrip brain mask: %s", " ".join(call))
+        done = subprocess.run(call[:-1] + [str(partial)], capture_output=True, text=True)
+        if done.returncode != 0 or not partial.exists():
+            raise ValueError(f"SynthStrip failed ({done.returncode}): {done.stderr[-2000:]}")
+        os.rename(partial, mask_path)
+    record["mask"] = file_record(mask_path)
+    return load_mask_nifti(mask_path, affine, shape), record
+
+
+def water_fat_region(args, scan, audit, folders, tag, baseline_tag, baseline):
+    """Return the fat region of the water/fat mode, deriving it once.
+
+    With ``--fat-psf-region head`` the region is the head mask minus the
+    brain mask dilated by ``WATER_FAT_BRAIN_MARGIN_MM``; slices without brain
+    voxels are entirely fat region. The head mask defaults to
+    :func:`utils.water_fat_psf.head_mask` of the lambda-0 image, the brain
+    mask to SynthStrip on its magnitude NIfTI. Otherwise the region is the
+    given mask.
+
+    Args:
+        args: Parsed command-line arguments.
+        scan: Header-only TSE measurement (export geometry).
+        audit: ``audit_tse`` report.
+        folders: TSE output folders; writes ``nifti/<tag>_fat_region.nii.gz``
+            (and ``_head_mask``/``_brain_mask`` when derived) and
+            ``reports/<tag>_fat_region.json``.
+        tag: File tag of the water/fat lambda-0 products.
+        baseline_tag: File tag of the calibrated lambda-0 products.
+        baseline: Calibrated lambda-0 volume (Nx, Ny, physical slice).
+
+    Returns:
+        tuple: Boolean region (Nx, Ny, physical slice) and its JSON record.
+
+    Raises:
+        ValueError: If saved files are partial or changed, a mask does not
+            fit the export grid, or the region is empty.
+    """
+    affine, _ = nifti_affine(scan, audit, baseline.shape)
+    shape = baseline.shape
+    path = folders["nifti"] / f"{tag}_fat_region.nii.gz"
+    report_path = folders["reports"] / f"{tag}_fat_region.json"
+    if path.exists() and report_path.exists():
+        report = json.loads(report_path.read_text())
+        if digest(path) != report["region_sha256"]:
+            raise ValueError(f"Changed fat region: {path}")
+        return load_mask_nifti(path, affine, shape), report
+    if path.exists() or report_path.exists():
+        raise ValueError(f"Partial fat region; move {path.name} or {report_path.name} aside")
+    voxel = audit["voxel_mm"]
+    if args.fat_psf_region == "head":
+        if args.fat_psf_head_mask is not None:
+            head, head_record = load_mask_nifti(args.fat_psf_head_mask, affine, shape), file_record(
+                args.fat_psf_head_mask)
+        else:
+            head, head_record = head_mask(abs(baseline), voxel)
+            head_record["image"] = f"{baseline_tag} lambda-0 magnitude"
+            save_mask_nifti(head, affine, folders["nifti"] / f"{tag}_head_mask.nii.gz")
+        if args.fat_psf_brain_mask is not None:
+            brain, brain_record = load_mask_nifti(args.fat_psf_brain_mask, affine, shape), file_record(
+                args.fat_psf_brain_mask)
+        else:
+            brain, brain_record = run_synthstrip(args.synthstrip, folders["nifti"] / f"{baseline_tag}_magnitude.nii.gz",
+                                                 folders["nifti"] / f"{tag}_brain_mask.nii.gz", affine, shape)
+        region, no_brain = fat_region_from_masks(head, brain, voxel, WATER_FAT_BRAIN_MARGIN_MM)
+        report = {"source": "head", "head_mask": head_record, "brain_mask": brain_record,
+                  "head_voxels": int(head.sum()), "brain_voxels": int(brain.sum()),
+                  "brain_margin_mm": WATER_FAT_BRAIN_MARGIN_MM, "physical_slices_without_brain": no_brain}
+    else:
+        region = load_mask_nifti(args.fat_psf_region, affine, shape)
+        report = {"source": "mask", **file_record(args.fat_psf_region)}
+    if not region.any():
+        raise ValueError("The fat region is empty")
+    save_mask_nifti(region, affine, path)
+    report.update(region_sha256=digest(path), region_voxels=int(region.sum()),
+                  region_voxels_per_physical_slice=region.sum(axis=(0, 1)).tolist())
+    save_json(report_path, report)
+    LOGGER.info("Fat region: %d voxels (%s)", report["region_voxels"], report["source"])
+    return region, report
+
+
+def sweep_fat_offsets(scan, meta, basis, calibration_folders, folders, encoding, cal_encoding, psf_fit, audit,
+                      args, region, grid_m, tag):
+    """Solve every group at lambda 0 with the two-PSF model at every grid offset.
+
+    Args:
+        scan, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit:
+            As for :func:`group_terms`.
+        folders: TSE output folders; writes
+            ``reports/<tag>_offset_sweep_group_XX.json`` per group (reused on
+            a rerun with the same grid).
+        args: Parsed arguments (device, CG settings, ESPIRiT crop).
+        region: Boolean fat region (Nx, Ny, physical slice).
+        grid_m: Offsets [m].
+        tag: File tag of the water/fat lambda-0 products.
+
+    Returns:
+        list: Per group ``data_energy`` and, per offset, the squared data
+        residual, CG iterations and convergence.
+
+    Raises:
+        ValueError: If a saved sweep belongs to another grid or group, or a
+            solve does not converge.
+    """
+    device = torch.device(args.device)
+    grid_mm = [round(float(value) * 1e3, 9) for value in grid_m]
+    rows = []
+    for group, physical in enumerate(encoding["pairs"]):
+        path = folders["reports"] / f"{tag}_offset_sweep_group_{group:02d}.json"
+        if path.exists():
+            row = json.loads(path.read_text())
+            if row["physical_indices_0based"] != physical.tolist() or \
+                    [entry["offset_mm"] for entry in row["offsets"]] != grid_mm:
+                raise ValueError(f"Saved offset sweep of another group or grid: {path}")
+            rows.append(row)
+            continue
+        require_free_space(folders["reports"], args.min_free_gib)
+        terms = group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit,
+                            device, args.espirit_crop)
+        measured = terms["data"] * terms["mask"]
+        entries = []
+        for offset_m, offset_mm in zip(grid_m, grid_mm):
+            fat = water_fat_term(physical, offset_m, region, terms["psf"], meta, cal_encoding, psf_fit)
+            x, info = cg_sense_mb2_wave_2d(terms["data"], terms["sens"], terms["phase"], terms["psf"], terms["mask"],
+                                           n_iter=args.max_iterations, tol=args.tolerance, lambda_l2=0,
+                                           verbose=False, return_info=True, fat=fat)
+            if not info["converged"]:
+                raise ValueError(f"The water/fat solve of group {group} at {offset_mm:g} mm did not converge")
+            residual = mb2_wave_forward(x, terms["sens"], terms["phase"], terms["psf"], terms["mask"], fat=fat) \
+                - measured
+            entries.append({"offset_mm": offset_mm, "iterations": info["iterations"],
+                            "residual_energy": float(torch.sum(abs(residual).double()**2).cpu())})
+            del fat, x, residual
+        row = {"group_0based": group, "physical_indices_0based": physical.tolist(),
+               "data_energy": float(torch.sum(abs(measured).double()**2).cpu()), "offsets": entries}
+        save_json(path, row)
+        LOGGER.info("Fat offset sweep group %d/%d: relative residual %s", group + 1, len(encoding["pairs"]),
+                    " ".join(f"{e['offset_mm']:g}:{np.sqrt(e['residual_energy'] / row['data_energy']):.5f}"
+                             for e in entries))
+        rows.append(row)
+        del terms, measured
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return rows
+
+
+def water_fat_offset(paths, scan, meta, basis, calibration_folders, folders, encoding, cal_encoding, psf_fit, audit,
+                     args, region, tag, baseline_tag):
+    """Return the fat offset of the water/fat mode and its selection record.
+
+    A fixed ``--fat-psf-offset-mm`` is used as given. Otherwise the fat
+    frequency (``FAT_CHEMICAL_SHIFT_PPM`` times the Larmor frequency of the
+    TWIX header) divided by the slice gradient at the center of the
+    excitation and refocusing pulses of the first echo trains predicts the
+    displacements in the PSF slice coordinate (:mod:`utils.water_fat_psf`);
+    every group is solved on a grid covering them
+    (:func:`sweep_fat_offsets`) and the offset with the lowest total data
+    residual is chosen.
+
+    Args:
+        paths: TSE inputs (``seq``).
+        scan, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit:
+            As for :func:`group_terms`.
+        folders: TSE output folders; writes ``reports/<tag>_offset_selection.json``.
+        args: Parsed arguments.
+        region: Boolean fat region (Nx, Ny, physical slice).
+        tag: File tag of the water/fat lambda-0 products.
+        baseline_tag: File tag of the calibrated lambda-0 products, whose
+            group residuals are recorded for comparison.
+
+    Returns:
+        tuple: ``(offset_m, record)``.
+    """
+    if args.fat_psf_offset_mm is not None:
+        return args.fat_psf_offset_mm * 1e-3, {"mode": "fixed", "chosen_offset_mm": args.fat_psf_offset_mm}
+    path = folders["reports"] / f"{tag}_offset_selection.json"
+    if path.exists():
+        record = json.loads(path.read_text())
+        return record["chosen_offset_mm"] * 1e-3, record
+    gradients = slice_select_gradients(sequence_details(paths["seq"])[0], WATER_FAT_PREDICTION_EXCITATIONS)
+    fat_hz = fat_frequency_hz(audit["frequency_hz"])
+    predicted = predicted_fat_offsets_m(gradients, fat_hz)
+    grid = offset_grid_m(predicted["interval"], WATER_FAT_OFFSET_STEP_MM * 1e-3, WATER_FAT_MARGIN_STEPS)
+    LOGGER.info("Fat offset: predicted %.3f to %.3f mm (fat %.1f Hz); grid %s mm", predicted["interval"][0] * 1e3,
+                predicted["interval"][1] * 1e3, fat_hz, " ".join(f"{v * 1e3:g}" for v in grid))
+    rows = sweep_fat_offsets(scan, meta, basis, calibration_folders, folders, encoding, cal_encoding, psf_fit,
+                             audit, args, region, grid, tag)
+    energy = np.array([[entry["residual_energy"] for entry in row["offsets"]] for row in rows])
+    data_energy = np.array([row["data_energy"] for row in rows])
+    result = select_offset(grid, energy, data_energy)
+    calibrated = [json.loads((folders["reports"] / f"{baseline_tag}_group_{g:02d}.json").read_text())
+                  ["relative_data_residual"] for g in range(len(rows))]
+    calibrated_total = float(np.sqrt(np.sum(np.square(calibrated) * data_energy) / data_energy.sum()))
+    to_mm = lambda value: None if value is None else round(value * 1e3, 6)  # noqa: E731
+    record = {"mode": "auto", "larmor_frequency_hz": audit["frequency_hz"], "fat_frequency_hz": fat_hz,
+              "slice_gradient_at_pulse_center_hz_per_m": {use: sorted({round(v, 3) for v in values})
+                                                          for use, values in gradients.items()},
+              "predicted_offsets_mm": {use: [to_mm(v) for v in values] for use, values in predicted.items()},
+              "grid_mm": [to_mm(v) for v in grid], "criterion": water_fat_settings(args)["offset"]["criterion"],
+              "total_relative_residual": result["total_relative_residual"],
+              "increase_over_chosen": result["increase_over_chosen"],
+              "calibrated_psf_total_relative_residual": calibrated_total,
+              "chosen_offset_mm": to_mm(result["chosen_m"]), "total_vertex_mm": to_mm(result["vertex_m"]),
+              "per_group_optimum_mm": {key: ([to_mm(v) for v in value] if key == "values" else to_mm(value))
+                                       for key, value in result["per_group_optimum_m"].items()},
+              "groups_lower_than_calibrated": int(np.sum(
+                  np.sqrt(energy.min(axis=1) / data_energy) < np.asarray(calibrated))),
+              "at_grid_edge": result["at_grid_edge"], "sweep_reports": f"{tag}_offset_sweep_group_XX.json"}
+    if result["at_grid_edge"]:
+        LOGGER.warning("The fat offset with the lowest residual, %g mm, lies at the edge of the predicted grid; "
+                       "check reports/%s and consider --fat-psf-offset-mm", record["chosen_offset_mm"], path.name)
+    save_json(path, record)
+    LOGGER.info("Fat offset %g mm chosen (vertex %s mm): total residual %.5f against %.5f with the calibrated PSF",
+                record["chosen_offset_mm"], record["total_vertex_mm"], min(result["total_relative_residual"]),
+                calibrated_total)
+    return result["chosen_m"], record
+
+
+def reconstruct_water_fat(paths, scan, meta, basis, calibration_folders, folders, encoding, cal_encoding, psf_fit,
+                          audit, args, baseline):
+    """Reconstruct every group with the water/fat two-PSF model and export the volume.
+
+    Runs after the calibrated lambda-0 reconstruction: fat region
+    (:func:`water_fat_region`), fat offset (:func:`water_fat_offset`), then
+    :func:`reconstruct_groups` with the two-PSF operator and the export. Files
+    carry ``lambda0<crop suffix><water/fat suffix>``, e.g.
+    ``lambda0_crop0p8_waterfat``.
+
+    Args:
+        paths: TSE inputs (``seq``).
+        scan, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit:
+            As for :func:`reconstruct_groups`.
+        folders: TSE output folders.
+        args: Parsed arguments.
+        baseline: Calibrated lambda-0 volume (Nx, Ny, physical slice).
+
+    Returns:
+        tuple: The water/fat mode (``offset_m``, ``region``, ``suffix``,
+        ``region_sha256``) for :func:`reconstruct_l1`, and the water/fat
+        lambda-0 volume.
+    """
+    suffix = water_fat_suffix(args.fat_psf_offset_mm)
+    baseline_tag = solver_tag(args.espirit_crop)
+    tag = baseline_tag + suffix
+    ensure_json(folders["reports"] / f"{tag}_settings.json", water_fat_settings(args))
+    region, region_record = water_fat_region(args, scan, audit, folders, tag, baseline_tag, baseline)
+    offset_m, selection = water_fat_offset(paths, scan, meta, basis, calibration_folders, folders, encoding,
+                                           cal_encoding, psf_fit, audit, args, region, tag, baseline_tag)
+    water_fat = {"offset_m": offset_m, "region": region, "suffix": suffix,
+                 "region_sha256": region_record["region_sha256"]}
+    LOGGER.info("Water/fat reconstruction: fat offset %g mm, %d fat-region voxels; tag %s", offset_m * 1e3,
+                region_record["region_voxels"], tag)
+    image, reports = reconstruct_groups(scan, meta, basis, calibration_folders, folders, encoding, cal_encoding,
+                                        psf_fit, audit, args, water_fat)
+    nifti = export_volume(image, scan, audit, folders, tag)
+    residuals = [r["relative_data_residual"] for r in reports]
+    calibrated = [json.loads((folders["reports"] / f"{baseline_tag}_group_{g:02d}.json").read_text())
+                  ["relative_data_residual"] for g in range(len(reports))]
+    ensure_json(folders["reports"] / f"{tag}_completed.json", {
+        "groups": len(reports), "shape": list(image.shape), "voxel_size_mm": audit["voxel_mm"],
+        "volume_sha256": digest(folders["arrays"] / f"{tag}_complex_physical_slices.npy"),
+        "fat_offset_mm": round(offset_m * 1e3, 6), "offset_mode": selection["mode"],
+        "fat_region_sha256": region_record["region_sha256"], "fat_region_voxels": region_record["region_voxels"],
+        "relative_data_residual_min_median_max": [min(residuals), float(np.median(residuals)), max(residuals)],
+        "groups_with_lower_residual_than_calibrated": int(np.sum(np.asarray(residuals) < np.asarray(calibrated))),
+        "calibrated_volume_sha256": digest(folders["arrays"] / f"{baseline_tag}_complex_physical_slices.npy"),
+        "nifti": nifti, "calibration_dir": str(calibration_folders["reports"].parent)})
+    LOGGER.info("Water/fat reconstruction complete: %s", nifti["magnitude"])
+    return water_fat, image
 
 
 def l1_tag(threshold_multiple, levels, max_iterations, tolerance):
@@ -2423,16 +2950,18 @@ def check_l1_support(audit, meta, levels):
                          "choose --l1-wavelet-levels so that both sizes are divisible by 2**levels")
 
 
-def l1_settings(args):
+def l1_settings(args, water_fat=None):
     """Return the settings record of one L1-wavelet run.
 
     Args:
         args: Parsed command-line arguments.
+        water_fat: None, or the water/fat mode of :func:`reconstruct_water_fat`.
 
     Returns:
         dict: Penalty, FISTA and noise-model settings (and the ESPIRiT crop
-        when it is not 0), stored as ``reports/<tag>_settings.json``; results
-        of the same tag with other settings are rejected.
+        when it is not 0, and the water/fat offset and region), stored as
+        ``reports/<tag>_settings.json``; results of the same tag with other
+        settings are rejected.
     """
     settings = {"threshold_multiple": args.l1_threshold_multiple, "wavelet": L1_WAVELET,
                 "levels": args.l1_wavelet_levels,
@@ -2448,6 +2977,10 @@ def l1_settings(args):
                                 "profile_group": "number of groups // 2", "profile_seed": L1_PROFILE_SEED}}
     if args.espirit_crop > 0:
         settings["espirit_crop"] = args.espirit_crop
+    if water_fat is not None:
+        settings["water_fat"] = {"fat_offset_mm": water_fat["offset_m"] * 1e3,
+                                 "fat_region_sha256": water_fat["region_sha256"],
+                                 "operator": "water/fat two-PSF operator of the lambda-0 start"}
     return settings
 
 
@@ -2528,7 +3061,8 @@ def noise_profile_from_fit(terms, prediction, cov, whitener, rows, max_iteration
     far margins.
 
     Args:
-        terms: :func:`group_terms` result of one MB2 group.
+        terms: :func:`group_terms` result of one MB2 group (with its ``fat``
+            term in the water/fat mode).
         prediction: k-space predicted by its lambda-0 solution.
         cov, whitener: :func:`l1_group_whitening` results.
         rows: Native readout rows.
@@ -2545,6 +3079,7 @@ def noise_profile_from_fit(terms, prediction, cov, whitener, rows, max_iteration
             somewhere in the FOV (too few data per unknown).
     """
     data, sens, phase, psf, mask = (terms[key] for key in ("data", "sens", "phase", "psf", "mask"))
+    fat = terms.get("fat")
     nx_os, ny = data.shape[1:]
     outer = outer_lines(terms["lines"], ny, L1_OUTER_LINE_FRACTION)
     if len(outer) < L1_MIN_OUTER_LINES:
@@ -2555,10 +3090,11 @@ def noise_profile_from_fit(terms, prediction, cov, whitener, rows, max_iteration
     # solved exactly like the measured data.
     noise = colored_noise(cov, np.ones(nx_os), tuple(data.shape), L1_PROFILE_SEED).to(data.device) * mask
     solution, info = cg_sense_mb2_wave_2d(noise, sens, phase, psf, mask, n_iter=max_iterations, tol=tolerance,
-                                          lambda_l2=0, verbose=False, return_info=True)
+                                          lambda_l2=0, verbose=False, return_info=True, fat=fat)
     if not info["converged"]:
         raise ValueError("The synthetic noise solve of the noise profile did not converge")
-    synthetic = whitened_hybrid_power(noise - mb2_wave_forward(solution, sens, phase, psf, mask), whitener, outer)
+    synthetic = whitened_hybrid_power(noise - mb2_wave_forward(solution, sens, phase, psf, mask, fat=fat), whitener,
+                                      outer)
     remaining = synthetic / np.real(np.diag(cov)).mean()
     if remaining[rows].min() < L1_MIN_RESIDUAL_FRACTION:
         raise ValueError(f"The lambda-0 fit leaves only {remaining[rows].min():.1%} of the noise power in the "
@@ -2568,13 +3104,14 @@ def noise_profile_from_fit(terms, prediction, cov, whitener, rows, max_iteration
 
 
 def estimate_noise_profile(scan, meta, basis, calibration_folders, folders, encoding, cal_encoding, psf_fit,
-                           audit, args, baseline):
+                           audit, args, baseline, water_fat=None):
     """Estimate, or reload, the readout noise-variance profile of this scan.
 
     Uses the central slice group and its lambda-0 solution; see
     :func:`noise_profile_from_fit`. With an ESPIRiT crop the files carry its
-    :func:`crop_suffix`, because the fit and its lambda-0 solution depend on
-    the maps.
+    :func:`crop_suffix`, and in the water/fat mode also the water/fat suffix,
+    because the fit and its lambda-0 solution depend on the maps and on the
+    operator.
 
     Args:
         scan, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit:
@@ -2583,7 +3120,8 @@ def estimate_noise_profile(scan, meta, basis, calibration_folders, folders, enco
             ``reports/l1_noise_profile.json`` and
             ``figures/l1_noise_profile.png``.
         args: Parsed arguments (device and CG settings).
-        baseline: lambda-0 volume (Nx, Ny, physical slice).
+        baseline: lambda-0 volume (Nx, Ny, physical slice) of the same operator.
+        water_fat: None, or the water/fat mode of :func:`reconstruct_water_fat`.
 
     Returns:
         tuple: ``(relative_variance, sha256)``, float64 (Nx_os,) and the
@@ -2594,7 +3132,7 @@ def estimate_noise_profile(scan, meta, basis, calibration_folders, folders, enco
             :func:`l1_group_whitening` or :func:`noise_profile_from_fit`
             fails.
     """
-    suffix = crop_suffix(args.espirit_crop)
+    suffix = crop_suffix(args.espirit_crop) + (water_fat["suffix"] if water_fat is not None else "")
     cache = folders["cache"] / f"l1_noise_profile{suffix}.npz"
     report_path = folders["reports"] / f"l1_noise_profile{suffix}.json"
     if cache.exists() and report_path.exists():
@@ -2609,10 +3147,10 @@ def estimate_noise_profile(scan, meta, basis, calibration_folders, folders, enco
     rows = native_rows(nx, nx_os)
     group = len(encoding["pairs"]) // 2
     terms = group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit,
-                        torch.device(args.device), args.espirit_crop)
+                        torch.device(args.device), args.espirit_crop, water_fat=water_fat)
     start = pad_native(baseline[:, :, terms["physical"]].transpose(2, 0, 1), rows, nx_os)
     prediction = mb2_wave_forward(start.to(terms["data"].device), terms["sens"], terms["phase"], terms["psf"],
-                                  terms["mask"])
+                                  terms["mask"], fat=terms.get("fat"))
     cov, whitener, whitening = l1_group_whitening(terms, prediction)
     result = noise_profile_from_fit(terms, prediction, cov, whitener, rows, args.max_iterations, args.tolerance)
     del prediction, terms
@@ -2684,7 +3222,8 @@ def l1_noise_null(group, terms, cov, whitener, profile, regions, rows, max_itera
 
     Args:
         group: Zero-based group index; the seed is ``L1_NULL_SEED + group``.
-        terms: :func:`group_terms` result.
+        terms: :func:`group_terms` result (with its ``fat`` term in the
+            water/fat mode).
         cov, whitener: :func:`l1_group_whitening` results.
         profile: Readout noise-variance profile (Nx_os,).
         regions: :func:`sigma_regions` result.
@@ -2706,14 +3245,15 @@ def l1_noise_null(group, terms, cov, whitener, profile, regions, rows, max_itera
     del noise
     image, info = cg_sense_mb2_wave_2d(noisy, sens, terms["phase"], terms["psf"], terms["mask"],
                                        n_iter=max_iterations, tol=tolerance, lambda_l2=0, verbose=False,
-                                       return_info=True)
+                                       return_info=True, fat=terms.get("fat"))
     if not info["converged"]:
         raise ValueError(f"The noise-only solve of group {group} did not converge")
     line_fraction = float(terms["mask"].mean())
     return {"seed": L1_NULL_SEED + group,
             "sigma_lambda0_noise_rms": region_rms(image[:, rows].cpu().numpy(), regions),
             "normal_diagonal": normal_diagonal(sens, rows, regions, line_fraction),
-            "lipschitz": 1.05 * normal_operator_norm(sens, terms["phase"], terms["psf"], terms["mask"]),
+            "lipschitz": 1.05 * normal_operator_norm(sens, terms["phase"], terms["psf"], terms["mask"],
+                                                     fat=terms.get("fat")),
             "region_voxels": regions.sum(axis=(1, 2)).tolist(), "noise_solver": info}
 
 
@@ -2721,7 +3261,8 @@ def solve_l1_group(terms, start, whitener, null, rows, args):
     """Solve one whitened MB2 group with L1-wavelet FISTA.
 
     Args:
-        terms: :func:`group_terms` result.
+        terms: :func:`group_terms` result (with its ``fat`` term in the
+            water/fat mode).
         start: lambda-0 solution (band, Nx_os, Ny) on the device.
         whitener: Far-margin coil whitener.
         null: :func:`l1_noise_null` result.
@@ -2741,18 +3282,19 @@ def solve_l1_group(terms, start, whitener, null, rows, args):
     x, info = fista_l1_wavelet_mb2_wave(data, sens, terms["phase"], terms["psf"], terms["mask"], lam, rows,
                                         x0=start, n_iter=args.l1_max_iterations, tol=args.l1_tolerance,
                                         lipschitz=null["lipschitz"], wavelet=L1_WAVELET,
-                                        levels=args.l1_wavelet_levels)
+                                        levels=args.l1_wavelet_levels, fat=terms.get("fat"))
     del sens, data
     changes = info.pop("relative_change_history")
     measured = terms["data"] * terms["mask"]
-    prediction = mb2_wave_forward(x, terms["sens"], terms["phase"], terms["psf"], terms["mask"])
+    prediction = mb2_wave_forward(x, terms["sens"], terms["phase"], terms["psf"], terms["mask"],
+                                  fat=terms.get("fat"))
     return x, {"threshold_multiple": args.l1_threshold_multiple, "lambda": lam, "fista": info,
                "fista_relative_change_last10": changes[-10:],
                "relative_data_residual": relative_norm(prediction - measured, measured)}
 
 
 def reconstruct_l1(scan, meta, basis, calibration_folders, folders, encoding, cal_encoding, psf_fit, audit,
-                   args, baseline):
+                   args, baseline, water_fat=None):
     """Reconstruct every MB2 group with L1-wavelet FISTA and export the volume.
 
     Per group: far-margin whitening, a noise-only lambda-0 solve that sets
@@ -2760,13 +3302,16 @@ def reconstruct_l1(scan, meta, basis, calibration_folders, folders, encoding, ca
     ``lambda_b = C * sigma_b * mean diag(A^H A)_b``. The noise-only results
     do not depend on C and are shared by every L1 setting of the folder with
     the same ESPIRiT crop; a crop tags every file with its :func:`crop_suffix`.
+    In the water/fat mode every step uses the two-PSF operator, starts from
+    its lambda-0 solution, and the files also carry the water/fat suffix.
 
     Args:
         scan, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit, audit:
             As for :func:`reconstruct_groups`.
         folders: TSE output folders.
         args: Parsed arguments.
-        baseline: lambda-0 volume (Nx, Ny, physical slice).
+        baseline: lambda-0 volume (Nx, Ny, physical slice) of the same operator.
+        water_fat: None, or the water/fat mode of :func:`reconstruct_water_fat`.
 
     Returns:
         tuple: complex64 L1 volume (Nx, Ny, physical slice) and the group
@@ -2779,12 +3324,12 @@ def reconstruct_l1(scan, meta, basis, calibration_folders, folders, encoding, ca
     nx, ny, nx_os, nslices = (int(meta[key]) for key in ("Nx", "Ny", "Nx_os", "Nslices"))
     rows = native_rows(nx, nx_os)
     device = torch.device(args.device)
-    suffix = crop_suffix(args.espirit_crop)
+    suffix = crop_suffix(args.espirit_crop) + (water_fat["suffix"] if water_fat is not None else "")
     tag = l1_tag(args.l1_threshold_multiple, args.l1_wavelet_levels, args.l1_max_iterations,
                  args.l1_tolerance) + suffix
-    ensure_json(folders["reports"] / f"{tag}_settings.json", l1_settings(args))
+    ensure_json(folders["reports"] / f"{tag}_settings.json", l1_settings(args, water_fat))
     profile, profile_digest = estimate_noise_profile(scan, meta, basis, calibration_folders, folders, encoding,
-                                                     cal_encoding, psf_fit, audit, args, baseline)
+                                                     cal_encoding, psf_fit, audit, args, baseline, water_fat)
     image = np.zeros((nx, ny, nslices), np.complex64)
     reports = []
     for group, physical in enumerate(encoding["pairs"]):
@@ -2803,9 +3348,10 @@ def reconstruct_l1(scan, meta, basis, calibration_folders, folders, encoding, ca
         else:
             require_free_space(folders["arrays"], args.min_free_gib)
             terms = group_terms(scan, group, meta, basis, calibration_folders, encoding, cal_encoding, psf_fit,
-                                audit, device, args.espirit_crop)
+                                audit, device, args.espirit_crop, water_fat=water_fat)
             start = pad_native(baseline[:, :, physical].transpose(2, 0, 1), rows, nx_os).to(device)
-            prediction = mb2_wave_forward(start, terms["sens"], terms["phase"], terms["psf"], terms["mask"])
+            prediction = mb2_wave_forward(start, terms["sens"], terms["phase"], terms["psf"], terms["mask"],
+                                          fat=terms.get("fat"))
             cov, whitener, whitening = l1_group_whitening(terms, prediction)
             del prediction
             # The noise-only solve does not depend on C; it is saved once per group and profile.
@@ -2858,8 +3404,7 @@ def reconstruct_l1(scan, meta, basis, calibration_folders, folders, encoding, ca
     ensure_json(folders["reports"] / f"{tag}_completed.json", {
         "groups": len(reports), "shape": list(image.shape), "voxel_size_mm": audit["voxel_mm"],
         "volume_sha256": digest(path), "noise_profile_sha256": profile_digest,
-        "lambda0_volume_sha256": digest(folders["arrays"] /
-                                        f"{solver_tag(args.espirit_crop)}_complex_physical_slices.npy"),
+        "lambda0_volume_sha256": digest(folders["arrays"] / f"{SOLVER_TAG}{suffix}_complex_physical_slices.npy"),
         "fista_converged_groups": sum(bool(r["fista"]["converged"]) for r in reports),
         "relative_data_residual_min_median_max": [min(residuals), float(np.median(residuals)),
                                                   max(residuals)],
@@ -2888,12 +3433,7 @@ def export_volume(image, scan, audit, folders, tag):
     Raises:
         ValueError: If the written values or affine differ on readback.
     """
-    affine, spacing, _ = make_nifti_affine_from_twix(
-        twix_obj=scan, npy_shape=image.shape,
-        twix_array_axis_roles=("readout", "phase", "slice"),
-        twix_array_axis_flips=(False, False, False), twix_inplane_rot_sign=-1,
-        twix_use_fov_for_voxel_size=False, voxel_size_mm=tuple(audit["voxel_mm"]),
-        twix_center_sct_override=audit["center_sct_mm"])
+    affine, spacing = nifti_affine(scan, audit, image.shape)
     scanner_image = np.flip(image, axis=(1, 2))
     paths = {}
     for part, value in (("magnitude", np.abs(scanner_image)), ("phase", np.angle(scanner_image))):
@@ -2917,6 +3457,27 @@ def export_volume(image, scan, audit, folders, tag):
                  "axis_codes": list(nib.aff2axcodes(affine)), "data_axis_flips": [False, True, True],
                  "center_sct_mm": audit["center_sct_mm"], "readback_exact": True})
     return paths
+
+
+def nifti_affine(scan, audit, shape):
+    """Return the scanner-geometry affine of the NIfTI export and its voxel spacing.
+
+    Args:
+        scan: Header-only TSE measurement (geometry source).
+        audit: ``audit_tse`` report (voxel size and stack center).
+        shape: Volume shape (Nx, Ny, physical slice).
+
+    Returns:
+        tuple: ``(affine, spacing)``; the 4 x 4 RAS affine of the flipped
+        export array (see :func:`export_volume`) and the voxel spacing [mm].
+    """
+    affine, spacing, _ = make_nifti_affine_from_twix(
+        twix_obj=scan, npy_shape=shape,
+        twix_array_axis_roles=("readout", "phase", "slice"),
+        twix_array_axis_flips=(False, False, False), twix_inplane_rot_sign=-1,
+        twix_use_fov_for_voxel_size=False, voxel_size_mm=tuple(audit["voxel_mm"]),
+        twix_center_sct_override=audit["center_sct_mm"])
+    return affine, spacing
 
 
 def save_montage(image, voxel_mm, path):

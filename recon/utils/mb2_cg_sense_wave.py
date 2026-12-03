@@ -8,6 +8,17 @@ the forward model is
 ``P_b`` is a hybrid-space Wave PSF.  The module never transforms across the
 physical-slice/band dimension; in particular, it performs no ``kz`` FFT.
 The established no-Wave MB2 implementation remains in ``mb2_cg_sense.py``.
+
+Every function takes an optional ``fat`` term (see
+:class:`utils.water_fat_psf.FatTerm`): an object with the attributes
+``psf_difference`` (fat PSF minus water PSF, shaped like ``wave_psf``) and
+``region`` (real fat-region mask, shaped ``(band, Nx_os, Ny)``). The
+operator then becomes the water/fat two-PSF operator
+
+``E x = E(P) x + E(P_fat - P)(M_fat * x)``,
+
+which equals ``E(P)((1 - M_fat) x) + E(P_fat)(M_fat x)`` for a binary
+region. With ``fat=None`` (the default) the arithmetic is unchanged.
 """
 
 import torch
@@ -15,7 +26,7 @@ import torch
 from utils.wave_cg_sense_precondition import fftc_dim, ifftc_dim
 
 
-def mb2_wave_forward(x, sens, caipi_phase, wave_psf, mask):
+def mb2_wave_forward(x, sens, caipi_phase, wave_psf, mask, fat=None):
     """Apply the 2D MB2 Wave encoding operator.
 
     Parameters
@@ -30,6 +41,8 @@ def mb2_wave_forward(x, sens, caipi_phase, wave_psf, mask):
         Band-specific hybrid-space Wave PSF shaped ``(band, Nx_os, Ny)``.
     mask : torch.Tensor
         Sampling mask broadcastable to ``(Ncoil, Nx_os, Ny)``.
+    fat : object, optional
+        Water/fat second PSF term (module docstring); None for one PSF.
 
     Returns
     -------
@@ -42,10 +55,13 @@ def mb2_wave_forward(x, sens, caipi_phase, wave_psf, mask):
     hybrid = hybrid * wave_psf[:, None, :, :]
     kspace_bands = fftc_dim(hybrid, dim=3)
     kspace_bands = kspace_bands * caipi_phase[:, None, None, :]
-    return kspace_bands.sum(dim=0) * mask
+    kspace = kspace_bands.sum(dim=0) * mask
+    if fat is None:
+        return kspace
+    return kspace + mb2_wave_forward(fat.region * x, sens, caipi_phase, fat.psf_difference, mask)
 
 
-def mb2_wave_adjoint(y, sens, caipi_phase, wave_psf, mask):
+def mb2_wave_adjoint(y, sens, caipi_phase, wave_psf, mask, fat=None):
     """Apply the Hermitian adjoint of :func:`mb2_wave_forward`.
 
     Parameters
@@ -55,6 +71,8 @@ def mb2_wave_adjoint(y, sens, caipi_phase, wave_psf, mask):
     sens, caipi_phase, wave_psf, mask : torch.Tensor
         Encoding terms with the shapes documented by
         :func:`mb2_wave_forward`.
+    fat : object, optional
+        Water/fat second PSF term (module docstring); None for one PSF.
 
     Returns
     -------
@@ -74,7 +92,10 @@ def mb2_wave_adjoint(y, sens, caipi_phase, wave_psf, mask):
     hybrid = ifftc_dim(kspace_bands, dim=3)
     hybrid = hybrid * torch.conj(wave_psf)[:, None, :, :]
     image_coils = ifftc_dim(hybrid, dim=2)
-    return (torch.conj(sens) * image_coils).sum(dim=1)
+    image = (torch.conj(sens) * image_coils).sum(dim=1)
+    if fat is None:
+        return image
+    return image + fat.region * mb2_wave_adjoint(y, sens, caipi_phase, fat.psf_difference, mask)
 
 
 def cg_sense_mb2_wave_2d(
@@ -89,6 +110,7 @@ def cg_sense_mb2_wave_2d(
     use_preconditioner=True,
     verbose=True,
     return_info=False,
+    fat=None,
 ):
     """Solve the regularized MB2 Wave normal equations with PCG.
 
@@ -109,6 +131,10 @@ def cg_sense_mb2_wave_2d(
         Print per-iteration convergence information when true.
     return_info : bool
         Return solver diagnostics together with the image when true.
+    fat : object, optional
+        Water/fat second PSF term (module docstring); None for one PSF.
+        The diagonal coil-power preconditioner and the stopping rule are
+        the same with and without it.
 
     Returns
     -------
@@ -135,17 +161,18 @@ def cg_sense_mb2_wave_2d(
     def normal_operator(image):
         """Apply the regularized normal operator to the band images."""
         result = mb2_wave_adjoint(
-            mb2_wave_forward(image, sens, caipi_phase, wave_psf, mask),
+            mb2_wave_forward(image, sens, caipi_phase, wave_psf, mask, fat=fat),
             sens,
             caipi_phase,
             wave_psf,
             mask,
+            fat=fat,
         )
         if lambda_l2:
             result = result + lambda_l2 * image
         return result
 
-    b = mb2_wave_adjoint(y, sens, caipi_phase, wave_psf, mask)
+    b = mb2_wave_adjoint(y, sens, caipi_phase, wave_psf, mask, fat=fat)
     x = torch.zeros_like(b)
     residual = b.clone()
     b_power = torch.vdot(b.reshape(-1), b.reshape(-1)).real + 1e-24

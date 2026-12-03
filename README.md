@@ -176,9 +176,12 @@ For MB2 data, `--l1-threshold-multiple 0.5` adds an L1-wavelet regularized
 reconstruction whose band weights are scaled by the noise measured in the scan
 itself. `--espirit-crop 0.8` zeroes the coil maps outside the ESPIRiT support,
 which removes the amplified noise of an empty FOV; its results are tagged
-`_crop0p8` and share the output folder with the default crop-0 results. On a
-CPU, `--csm-workers N` runs the ESPIRiT map estimation in N parallel
-processes.
+`_crop0p8` and share the output folder with the default crop-0 results. For
+MB2 scans with the z-cosine Wave and no fat suppression,
+`--fat-psf-region head` (or a fat-region mask) adds a water/fat two-PSF
+reconstruction that removes the replicas of subcutaneous fat one Wave period
+outside the scalp; its results are tagged `_waterfat`. On a CPU,
+`--csm-workers N` runs the ESPIRiT map estimation in N parallel processes.
 
 `evaluation/compare_reconstructions.py` compares a reconstruction with a
 reference result, for example for a regression after a software update.
