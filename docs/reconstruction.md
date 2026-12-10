@@ -241,7 +241,13 @@ Fourier-z test establishes.
   coil-vector projection (after an exact Wave-PSF deconvolution for Wave data),
   on an undersampled grid by the data residual of a CG solve with each map. The
   stated mapping must give the lower residual on all five and a residual below
-  0.4 and below half the reversed one on the second and fourth. These
+  0.4 and below half the reversed one on the second and fourth. A test slice
+  whose reversed candidate is its neighbour (or itself, for an odd slice
+  count), which happens at the stack centre, is recorded with
+  `reversed_candidate_adjacent: true` but does not decide: the two maps are
+  nearly the same, so their residuals differ by noise only (0.118 vs 0.112 on
+  a 2026-12-10 FLAIR scan whose other test slices gave 0.10-0.13 vs
+  0.72-1.0). These
   residuals count the noise of the data, so noise-dominated data (small
   voxels, a small object in the oversampled readout) cannot meet the two
   limits even with the right maps. For a slice that misses them, the noise is

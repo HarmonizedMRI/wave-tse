@@ -298,6 +298,9 @@ class MB1WaveTests(unittest.TestCase):
             report = json.loads((folders["reports"] / "mb1_flash_mapping_validation.json").read_text())
             self.assertTrue(report["passed"])
             self.assertLess(max(r["stated_mapping_residual"] for r in report["slices"]), 1e-4)
+            # Six slices: test slices 0, 1, 2, 4, 5; only slice 2 has its neighbour (3) as reversed candidate.
+            adjacent = {r["physical_index"]: r["reversed_candidate_adjacent"] for r in report["slices"]}
+            self.assertEqual(adjacent, {0: False, 1: False, 2: True, 4: False, 5: False})
 
 
 def appended_test_sequence(meta, path, kz_sign=1):
@@ -546,6 +549,20 @@ class MB1NoisyMappingTests(unittest.TestCase):
         empty = cli.mb1_noise_evidence((.970, .974), (.05, .05), .9, 1.)
         self.assertLess(empty["stated_signal_share"], cli.MB1_MAPPING_MIN_SIGNAL_SHARE)
         self.assertFalse(cli.mb1_mapping_decision(self.deciding(.970, .974, **empty)))
+
+    def test_adjacent_reversed_candidate_does_not_decide(self):
+        """A centre slice whose reversed candidate is its neighbour may tie; a far slice may not."""
+        results = self.deciding(.13, .95)
+        results[2].update(stated_mapping_residual=.118, reversed_mapping_residual=.112)
+        self.assertFalse(cli.mb1_mapping_decision([dict(r) for r in results]))
+        results[2]["reversed_candidate_adjacent"] = True
+        self.assertTrue(cli.mb1_mapping_decision(results))
+        far = self.deciding(.13, .95)
+        far[2]["reversed_candidate_adjacent"] = True
+        far[0].update(stated_mapping_residual=.9, reversed_mapping_residual=.1)
+        self.assertFalse(cli.mb1_mapping_decision(far))
+        alone = [dict(r, reversed_candidate_adjacent=True) for r in self.deciding(.13, .95)]
+        self.assertFalse(cli.mb1_mapping_decision(alone))
 
     def test_margin_noise_energy(self):
         """White noise is measured on the margins; margins inside the native FOV give no estimate."""

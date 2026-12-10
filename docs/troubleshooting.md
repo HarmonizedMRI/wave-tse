@@ -123,8 +123,10 @@ another setting.
 **`MB1/FLASH physical mapping not established`.** The MB1 slices match the
 slice-reversed FLASH maps at least as well as the stated ones, or do not
 match the stated ones clearly; see `reports/mb1_flash_mapping_validation.json`.
-A stated residual above the reversed one on any slice means that the slice
-mapping or the calibration geometry is wrong; do not reconstruct. A deciding
+A stated residual above the reversed one on any slice whose reversed candidate
+is not adjacent (`reversed_candidate_adjacent: false`) means that the slice
+mapping or the calibration geometry is wrong; do not reconstruct. The centre
+test slice, whose reversed candidate is its neighbour, does not decide. A deciding
 slice with `established_by: null` missed the residual limits and either holds
 too little signal, or its noise is too low to explain the residual
 (`noise_only_residual` below the limits), which points to a poor fit rather

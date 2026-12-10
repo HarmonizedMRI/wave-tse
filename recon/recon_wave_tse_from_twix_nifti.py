@@ -2101,9 +2101,14 @@ def verify_mb1_calibration_mapping(scan, basis, meta, calibration_folders, folde
     Only a global slice-axis reversal is compared, never per-voxel fitting or
     other permutations; the stored crop-0 maps are used whatever
     ``--espirit-crop``, so one check serves every crop. The stated mapping
-    must win on all five slices and win clearly on the second and fourth,
+    must win on every test slice whose reversed candidate is another slice
+    than its neighbour or itself, and win clearly on the second and fourth,
     which lie inside the well-supported stack; :func:`mb1_mapping_decision`
-    states the rule. With the y-sine Wave,
+    states the rule. At the stack centre the reversed candidate is the
+    adjacent slice (or the slice itself for an odd count), whose maps are
+    nearly the same, so that comparison measures noise only; the slice is
+    flagged ``reversed_candidate_adjacent`` and does not decide. With the
+    y-sine Wave,
     a complete grid is first deconvolved exactly with the Wave PSF of each
     slice. An undersampled grid has no coil images to project, so the residual
     is then the data residual of a CG solve with each map.
@@ -2148,7 +2153,8 @@ def verify_mb1_calibration_mapping(scan, basis, meta, calibration_folders, folde
         physical = int(encoding["pairs"][group][0])
         candidates = (physical, nslices - 1 - physical)
         data, _ = load_group_data(scan, group, basis, encoding, nx_os, ny)
-        result = {"raw_sli": sli, "physical_index": physical}
+        result = {"raw_sli": sli, "physical_index": physical, "reversed_physical_index": candidates[1],
+                  "reversed_candidate_adjacent": abs(candidates[0] - candidates[1]) <= 1}
         deciding = sli in slices[1:4:2]
         if not complete:
             psf = np.ones((1, nx_os, ny), np.complex64)
@@ -2197,7 +2203,8 @@ def verify_mb1_calibration_mapping(scan, basis, meta, calibration_folders, folde
         method = "Data residual of a one-band CG-SENSE solve of the undersampled grid with each fixed FLASH CSM"
     report = {"passed": bool(passed), "raw_sli_to_physical": encoding["mapping"].tolist(), "slices": results,
               "method": method,
-              "rule": f"stated residual below the reversed one on every slice; on the second and fourth, stated "
+              "rule": f"stated residual below the reversed one on every slice whose reversed candidate is not "
+                      f"its neighbour or itself (reversed_candidate_adjacent); on the second and fourth, stated "
                       f"residual < {MB1_MAPPING_MAX_RESIDUAL:g} and < {MB1_MAPPING_MAX_RESIDUAL_RATIO:g} x reversed, "
                       f"or, where the margin noise alone exceeds such a limit, stated signal share >= "
                       f"{MB1_MAPPING_MIN_SIGNAL_SHARE:g} and reversed signal share < "
@@ -2288,8 +2295,13 @@ def mb1_noise_evidence(residuals, floors, noise_energy, data_energy):
 def mb1_mapping_decision(results):
     """Decide the MB1 slice mapping from the test-slice results and record what decided.
 
-    The stated maps must give the lower residual on every test slice. On the
-    second and fourth slice they must also win clearly, by one of two rules:
+    The stated maps must give the lower residual on every test slice whose
+    reversed candidate is not its neighbour or itself
+    (``reversed_candidate_adjacent`` false or absent): such a pair has nearly
+    the same maps, so its comparison measures noise only. At least one test
+    slice must be compared.
+    On the second and fourth slice the stated maps must also win clearly, by
+    one of two rules:
 
     - residual limits: stated residual below 0.4 and below half the reversed
       one;
@@ -2299,8 +2311,9 @@ def mb1_mapping_decision(results):
       maps explain less than half of it.
 
     Args:
-        results: Per test slice a dict with ``stated_mapping_residual`` and
-            ``reversed_mapping_residual``; deciding slices that miss the
+        results: Per test slice a dict with ``stated_mapping_residual``,
+            ``reversed_mapping_residual`` and optionally
+            ``reversed_candidate_adjacent``; deciding slices that miss the
             residual limits also hold the :func:`mb1_noise_evidence` entries.
             The function adds ``established_by`` (``"residual limits"``,
             ``"explained signal"`` or None) to the deciding slices.
@@ -2308,7 +2321,8 @@ def mb1_mapping_decision(results):
     Returns:
         bool: True when the stated mapping is established.
     """
-    passed = all(r["stated_mapping_residual"] < r["reversed_mapping_residual"] for r in results)
+    compared = [r for r in results if not r.get("reversed_candidate_adjacent", False)]
+    passed = bool(compared) and all(r["stated_mapping_residual"] < r["reversed_mapping_residual"] for r in compared)
     for r in results[1:4:2]:
         stated, reversed_residual = r["stated_mapping_residual"], r["reversed_mapping_residual"]
         noise_only = r.get("noise_only_residual")
